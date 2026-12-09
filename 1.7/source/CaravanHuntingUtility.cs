@@ -19,6 +19,9 @@ namespace Caravan_Sustenance
         public float DailyNutrition;
         public float EstimatedHarvestNutrition;
         public float EstimatedHarvestMass;
+        internal Pawn Shooter;
+        internal HuntAttack Attack;
+        internal HuntingAmmoPayment Payment;
     }
 
     [StaticConstructorOnStartup]
@@ -47,6 +50,8 @@ namespace Caravan_Sustenance
         private static WorkTypeDef cookingWorkType;
         private static ThingDef mealDefCache;
         private static bool mealDefCacheComputed;
+
+        private readonly record struct HunterCandidate(Pawn Pawn, int Shooting, HuntAttack Attack, HuntAttack Fallback);
 
         private static StatDef ButcheryFleshEfficiencyStat =>
             butcheryFleshEfficiencyStat ?? (butcheryFleshEfficiencyStat = DefDatabase<StatDef>.GetNamed("ButcheryFleshEfficiency"));
@@ -181,14 +186,15 @@ namespace Caravan_Sustenance
 
                 if (status.EstimatedHarvestNutrition > 0f && state.nutritionCredit >= status.EstimatedHarvestNutrition)
                 {
-                    if (TryHarvest(caravan, status, state))
+                    string failure = TryHarvest(caravan, status, state);
+                    if (failure == null)
                     {
                         state.nutritionCredit -= status.EstimatedHarvestNutrition;
                         Logger.Message($"Caravan {caravan.ID} harvested {status.Prey.defName}; credit now {state.nutritionCredit:0.###}.");
                     }
-                    else
+                    else if (shouldLog)
                     {
-                        Logger.Message($"Caravan {caravan.ID} deferred harvesting {status.Prey.defName}: insufficient cargo space.");
+                        Logger.Message($"Caravan {caravan.ID} deferred harvesting {status.Prey.defName}: {failure.Translate()}");
                     }
                 }
             }
@@ -209,16 +215,8 @@ namespace Caravan_Sustenance
             }
 
             List<Pawn> pawns = CaravanPawnUtility.GetPawns(caravan);
-            float sumSkillContribution = 0f;
-            for (int i = 0; i < pawns.Count; i++)
-            {
-                if (IsEligibleHunter(pawns[i], out int shootingLevel))
-                {
-                    status.Hunters.Add(pawns[i]);
-                    sumSkillContribution += SkillContributionPerLevel * shootingLevel;
-                }
-            }
-            if (status.Hunters.Count == 0)
+            List<HunterCandidate> candidates = GetHunterCandidates(pawns);
+            if (candidates.Count == 0)
             {
                 status.ReasonKey = "CaravanSustenance.Reason.NoHunter".Translate();
                 return status;
@@ -255,6 +253,13 @@ namespace Caravan_Sustenance
             }
             status.Prey = prey;
 
+            string hunterPause = SelectReadyHunters(status, candidates, pawns, out float sumSkillContribution);
+            if (hunterPause != null)
+            {
+                status.ReasonKey = hunterPause.Translate();
+                return status;
+            }
+
             Tile tile = Find.WorldGrid[caravan.Tile];
             float density = tile?.AnimalDensity ?? 0f;
             status.DailyNutrition = CalculateDailyNutrition(sumSkillContribution, density);
@@ -286,9 +291,23 @@ namespace Caravan_Sustenance
             return !p.Downed && !p.InMentalState && !p.CarriedByCaravan();
         }
 
-        private static bool IsEligibleHunter(Pawn p, out int shootingLevel)
+        private static List<HunterCandidate> GetHunterCandidates(List<Pawn> pawns)
         {
-            shootingLevel = 0;
+            List<HunterCandidate> candidates = new List<HunterCandidate>();
+            HashSet<Pawn> seen = new HashSet<Pawn>();
+            foreach (Pawn pawn in pawns)
+            {
+                if (seen.Add(pawn) && TryGetHunterCandidate(pawn, out HunterCandidate candidate))
+                {
+                    candidates.Add(candidate);
+                }
+            }
+            return candidates;
+        }
+
+        private static bool TryGetHunterCandidate(Pawn p, out HunterCandidate candidate)
+        {
+            candidate = default;
             if (!IsActiveCaravanPawn(p))
             {
                 return false;
@@ -304,12 +323,39 @@ namespace Caravan_Sustenance
                 {
                     return false;
                 }
-                Verb verb = p.TryGetAttackVerb(null, allowManualCastWeapons: true);
-                if (verb == null || verb.verbProps.IsMeleeAttack)
+                int skill = Mathf.Max(0, p.RaceProps.mechFixedSkillLevel);
+                Verb primary = p.equipment?.PrimaryEq?.PrimaryVerb;
+                Verb apparelVerb = p.apparel?.FirstApparelVerb;
+                if (!CombatExtendedHuntingCompat.NeedsReadOnlyCheck(primary) && !CombatExtendedHuntingCompat.NeedsReadOnlyCheck(apparelVerb))
+                {
+                    Verb verb = p.TryGetAttackVerb(null, allowManualCastWeapons: true);
+                    if (verb == null || verb.verbProps.IsMeleeAttack)
+                    {
+                        return false;
+                    }
+                    HuntAttack mechAttack = CombatExtendedHuntingCompat.NeedsReadOnlyCheck(verb)
+                        ? CombatExtendedHuntingCompat.InspectAttack(verb)
+                        : new HuntAttack(verb);
+                    candidate = new HunterCandidate(p, skill, mechAttack, default);
+                    return mechAttack.Verb != null;
+                }
+
+                // The normal mech lookup calls Available on its primary and apparel verbs.
+                if (primary?.verbProps.IsMeleeAttack == true && !CombatExtendedHuntingCompat.NeedsReadOnlyCheck(primary) && primary.Available())
                 {
                     return false;
                 }
-                shootingLevel = Mathf.Max(0, p.RaceProps.mechFixedSkillLevel);
+                HuntAttack equipped = CombatExtendedHuntingCompat.InspectAttack(primary);
+                HuntAttack apparel = equipped.Verb == null || equipped.Ammo != null || equipped.PauseKey != null
+                    ? CombatExtendedHuntingCompat.InspectAttack(apparelVerb)
+                    : default;
+                if (equipped.Verb == null && apparel.Verb == null)
+                {
+                    return false;
+                }
+                candidate = equipped.Verb == null
+                    ? new HunterCandidate(p, skill, apparel, default)
+                    : new HunterCandidate(p, skill, equipped, apparel.Ammo == null && apparel.PauseKey == null ? apparel : default);
                 return true;
             }
 
@@ -330,17 +376,73 @@ namespace Caravan_Sustenance
             {
                 return false;
             }
-            Verb primaryVerb = p.equipment.PrimaryEq?.PrimaryVerb;
-            if (primaryVerb == null || !primaryVerb.Available())
-            {
-                return false;
-            }
             if (!p.health.capacities.CapableOf(PawnCapacityDefOf.Manipulation) || !p.health.capacities.CapableOf(PawnCapacityDefOf.Sight))
             {
                 return false;
             }
-            shootingLevel = shooting.Level;
+
+            HuntAttack attack = CombatExtendedHuntingCompat.InspectAttack(p.equipment.PrimaryEq?.PrimaryVerb);
+            if (attack.Verb == null)
+            {
+                return false;
+            }
+            candidate = new HunterCandidate(p, shooting.Level, attack, default);
             return true;
+        }
+
+        private static string SelectReadyHunters(HuntingStatus status, List<HunterCandidate> candidates, List<Pawn> pawns, out float sumSkill)
+        {
+            sumSkill = 0f;
+            HashSet<ThingDef> compatible = null;
+            foreach (HunterCandidate candidate in candidates)
+            {
+                if (candidate.Attack.Ammo != null)
+                {
+                    compatible ??= new HashSet<ThingDef>(ReferenceEqualityComparer.Instance);
+                    compatible.UnionWith(candidate.Attack.Ammo.AmmoInPriorityOrder);
+                }
+            }
+            HuntingAmmoPayment.Inventory inventory = compatible == null ? null : new HuntingAmmoPayment.Inventory(pawns, compatible);
+            int shots = inventory == null ? 0 : HuntingAmmoPayment.ShotsFor(status.Prey);
+            int bestShooting = -1;
+            string pause = null;
+            foreach (HunterCandidate candidate in candidates)
+            {
+                HuntAttack attack = candidate.Attack;
+                string reason = attack.Ammo == null ? attack.PauseKey : inventory.Price(attack.Ammo, shots);
+                if (reason != null)
+                {
+                    if (candidate.Fallback.Verb == null)
+                    {
+                        if (pause == null || reason == HuntingAmmoPayment.UnsupportedReserve
+                            || (reason == HuntingAmmoPayment.InsufficientAmmo && pause == CombatExtendedHuntingCompat.CompatibilityPause))
+                        {
+                            pause = reason;
+                        }
+                        continue;
+                    }
+                    attack = candidate.Fallback;
+                }
+                status.Hunters.Add(candidate.Pawn);
+                sumSkill += SkillContributionPerLevel * candidate.Shooting;
+                if (status.Shooter == null || candidate.Shooting > bestShooting
+                    || (candidate.Shooting == bestShooting && candidate.Pawn.thingIDNumber < status.Shooter.thingIDNumber))
+                {
+                    status.Shooter = candidate.Pawn;
+                    status.Attack = attack;
+                    bestShooting = candidate.Shooting;
+                }
+            }
+            if (status.Shooter == null)
+            {
+                return pause ?? "CaravanSustenance.Reason.NoHunter";
+            }
+            if (status.Attack.Ammo != null)
+            {
+                status.Payment = new HuntingAmmoPayment(status.Shooter, status.Attack, shots);
+                inventory.Price(status.Attack.Ammo, shots, status.Payment);
+            }
+            return null;
         }
 
         private static bool IsEligibleCook(Pawn p, out int cookingLevel)
@@ -384,7 +486,10 @@ namespace Caravan_Sustenance
                     prey = pending;
                     return true;
                 }
-                state.pendingPreyDefName = null;
+                if (allowSelection)
+                {
+                    state.pendingPreyDefName = null;
+                }
             }
 
             if (!allowSelection)
@@ -527,132 +632,128 @@ namespace Caravan_Sustenance
             return commonality;
         }
 
-        private static bool TryHarvest(Caravan caravan, HuntingStatus status, CaravanHuntingState state)
+        private static string TryHarvest(Caravan caravan, HuntingStatus status, CaravanHuntingState state)
         {
             Pawn animal = PawnGenerator.GeneratePawn(status.Prey, null, caravan.Tile);
+            List<Thing> generated = new List<Thing>();
+            bool awarded = false;
             try
             {
-                float efficiency = status.Cook.GetStatValue(ButcheryFleshEfficiencyStat);
-                List<Thing> products = new List<Thing>(animal.ButcherProducts(status.Cook, efficiency));
-
-                ThingDef meatDef = status.Prey.race?.race?.meatDef;
-                List<Thing> meatStacks = new List<Thing>();
-                List<Thing> otherProducts = new List<Thing>();
+                List<Thing> products = PrepareHarvestProducts(animal, status, generated);
+                float totalMass = 0f;
                 foreach (Thing product in products)
                 {
-                    if (meatDef != null && product.def == meatDef)
-                    {
-                        meatStacks.Add(product);
-                    }
-                    else
-                    {
-                        otherProducts.Add(product);
-                    }
-                }
-
-                int totalMeatUnits = 0;
-                foreach (Thing meat in meatStacks)
-                {
-                    totalMeatUnits += meat.stackCount;
-                }
-                foreach (Thing meat in meatStacks)
-                {
-                    meat.Destroy();
-                }
-
-                ThingDef mealDef = GetMealDef();
-                float meatNutritionPerUnit = meatDef?.GetStatValueAbstract(StatDefOf.Nutrition) ?? 0f;
-                float meatUnitsPerMeal = meatNutritionPerUnit > 0f ? 0.5f / meatNutritionPerUnit : 0f;
-
-                int mealCount = meatUnitsPerMeal > 0f ? Mathf.FloorToInt(totalMeatUnits / meatUnitsPerMeal) : 0;
-                int meatUnitsConsumed = Mathf.Min(totalMeatUnits, Mathf.RoundToInt(mealCount * meatUnitsPerMeal));
-                int meatUnitsRemaining = Mathf.Max(0, totalMeatUnits - meatUnitsConsumed);
-
-                List<Thing> mealsToGive = new List<Thing>();
-                List<Thing> rawMeatToGive = new List<Thing>();
-
-                int mealsRemaining = mealCount;
-                while (mealsRemaining > 0)
-                {
-                    Thing meal = ThingMaker.MakeThing(mealDef);
-                    int stackCount = Mathf.Min(mealsRemaining, mealDef.stackLimit);
-                    meal.stackCount = stackCount;
-                    CompIngredients comp = meal.TryGetComp<CompIngredients>();
-                    if (comp != null && meatDef != null)
-                    {
-                        comp.ingredients.Add(meatDef);
-                    }
-                    meal.Notify_RecipeProduced(status.Cook);
-                    mealsToGive.Add(meal);
-                    mealsRemaining -= stackCount;
-                }
-
-                if (meatUnitsRemaining > 0 && meatDef != null)
-                {
-                    int remaining = meatUnitsRemaining;
-                    while (remaining > 0)
-                    {
-                        Thing raw = ThingMaker.MakeThing(meatDef);
-                        int stackCount = Mathf.Min(remaining, meatDef.stackLimit);
-                        raw.stackCount = stackCount;
-                        rawMeatToGive.Add(raw);
-                        remaining -= stackCount;
-                    }
-                }
-
-                float totalMass = 0f;
-                foreach (Thing t in mealsToGive)
-                {
-                    totalMass += t.stackCount * t.GetStatValue(StatDefOf.Mass);
-                }
-                foreach (Thing t in rawMeatToGive)
-                {
-                    totalMass += t.stackCount * t.GetStatValue(StatDefOf.Mass);
-                }
-                foreach (Thing t in otherProducts)
-                {
-                    totalMass += t.stackCount * t.GetStatValue(StatDefOf.Mass);
+                    totalMass += product.stackCount * product.GetStatValue(StatDefOf.Mass);
                 }
 
                 float availableMass = caravan.MassCapacity - caravan.MassUsage;
                 if (totalMass > availableMass)
                 {
-                    foreach (Thing t in mealsToGive)
-                    {
-                        t.Destroy();
-                    }
-                    foreach (Thing t in rawMeatToGive)
-                    {
-                        t.Destroy();
-                    }
-                    foreach (Thing t in otherProducts)
-                    {
-                        t.Destroy();
-                    }
-                    return false;
+                    return "CaravanSustenance.Reason.NoCargoSpace";
                 }
 
-                foreach (Thing t in mealsToGive)
+                HuntingAmmoPayment payment = null;
+                List<Pawn> pawns = null;
+                if (CombatExtendedHuntingCompat.Active)
                 {
-                    CaravanInventoryUtility.GiveThing(caravan, t);
-                }
-                foreach (Thing t in rawMeatToGive)
-                {
-                    CaravanInventoryUtility.GiveThing(caravan, t);
-                }
-                foreach (Thing t in otherProducts)
-                {
-                    CaravanInventoryUtility.GiveThing(caravan, t);
+                    if (!TryGetPrey(caravan, state, allowSelection: false, out PawnKindDef prey) || prey != status.Prey)
+                    {
+                        return "CaravanSustenance.Reason.NoWildlife";
+                    }
+                    pawns = CaravanPawnUtility.GetPawns(caravan);
+                    HuntingStatus live = new HuntingStatus { Prey = prey };
+                    string pause = SelectReadyHunters(live, GetHunterCandidates(pawns), pawns, out _);
+                    if (pause != null)
+                    {
+                        return pause;
+                    }
+                    payment = live.Payment;
                 }
 
+                if (payment == null)
+                {
+                    foreach (Thing product in products)
+                    {
+                        CaravanInventoryUtility.GiveThing(caravan, product);
+                    }
+                }
+                else
+                {
+                    string failure = payment.Deliver(caravan, pawns, products);
+                    if (failure != null)
+                    {
+                        return failure;
+                    }
+                }
+
+                awarded = true;
                 state.pendingPreyDefName = null;
                 state.pendingTile = -1;
-                return true;
+                return null;
             }
             finally
             {
-                Find.WorldPawns.PassToWorld(animal, PawnDiscardDecideMode.Discard);
+                if (!awarded)
+                {
+                    foreach (Thing product in generated)
+                    {
+                        HuntingAmmoPayment.DisposeThing(product);
+                    }
+                }
+                HuntingAmmoPayment.RunCleanup(() => Find.WorldPawns.PassToWorld(animal, PawnDiscardDecideMode.Discard),
+                    "discarding the temporary hunt animal");
             }
+        }
+
+        private static List<Thing> PrepareHarvestProducts(Pawn animal, HuntingStatus status, List<Thing> generated)
+        {
+            ThingDef meatDef = status.Prey.race?.race?.meatDef;
+            List<Thing> otherProducts = new List<Thing>();
+            int totalMeatUnits = 0;
+            float efficiency = status.Cook.GetStatValue(ButcheryFleshEfficiencyStat);
+            generated.AddRange(animal.ButcherProducts(status.Cook, efficiency));
+            foreach (Thing product in generated)
+            {
+                if (product.def == meatDef)
+                {
+                    totalMeatUnits += product.stackCount;
+                    product.Destroy();
+                }
+                else
+                {
+                    otherProducts.Add(product);
+                }
+            }
+
+            ThingDef mealDef = GetMealDef();
+            float meatNutritionPerUnit = meatDef?.GetStatValueAbstract(StatDefOf.Nutrition) ?? 0f;
+            float meatUnitsPerMeal = meatNutritionPerUnit > 0f ? 0.5f / meatNutritionPerUnit : 0f;
+            int mealCount = meatUnitsPerMeal > 0f ? Mathf.FloorToInt(totalMeatUnits / meatUnitsPerMeal) : 0;
+            int meatUnitsConsumed = Mathf.Min(totalMeatUnits, Mathf.RoundToInt(mealCount * meatUnitsPerMeal));
+            List<Thing> output = new List<Thing>();
+
+            while (mealCount > 0)
+            {
+                Thing meal = ThingMaker.MakeThing(mealDef);
+                generated.Add(meal);
+                int stackCount = Mathf.Min(mealCount, mealDef.stackLimit);
+                meal.stackCount = stackCount;
+                meal.TryGetComp<CompIngredients>()?.ingredients.Add(meatDef);
+                meal.Notify_RecipeProduced(status.Cook);
+                output.Add(meal);
+                mealCount -= stackCount;
+            }
+            int remainingMeat = totalMeatUnits - meatUnitsConsumed;
+            while (remainingMeat > 0)
+            {
+                Thing raw = ThingMaker.MakeThing(meatDef);
+                generated.Add(raw);
+                raw.stackCount = Mathf.Min(remainingMeat, meatDef.stackLimit);
+                output.Add(raw);
+                remainingMeat -= raw.stackCount;
+            }
+            output.AddRange(otherProducts);
+            return output;
         }
 
         private static ThingDef GetMealDef()
@@ -686,6 +787,7 @@ namespace Caravan_Sustenance
                 sb.Append("CaravanSustenance.Tooltip.Cook".Translate(status.Cook.LabelShortCap));
                 sb.AppendLine();
                 sb.Append("CaravanSustenance.Tooltip.Prey".Translate(status.Prey.LabelCap));
+                status.Payment?.AppendTooltip(sb);
                 sb.AppendLine();
                 sb.Append("CaravanSustenance.Tooltip.Rate".Translate(status.DailyNutrition.ToString("0.##")));
                 sb.AppendLine();

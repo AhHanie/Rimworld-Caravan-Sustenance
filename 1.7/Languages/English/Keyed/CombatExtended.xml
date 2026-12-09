@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LanguageData>
+  <CaravanSustenance.Reason.CEInsufficientAmmo>Not enough compatible ammunition for the next hunt.</CaravanSustenance.Reason.CEInsufficientAmmo>
+  <CaravanSustenance.Reason.CEUnsupportedReserve>The next hunt requires compatible loose rounds. This weapon's reserve packs or charged ammunition cannot be used for caravan hunting.</CaravanSustenance.Reason.CEUnsupportedReserve>
+  <CaravanSustenance.Reason.CECompatibility>Combat Extended weapon or ammunition data is unavailable for caravan hunting.</CaravanSustenance.Reason.CECompatibility>
+  <CaravanSustenance.Reason.CEHuntPlacementFailed>The caravan could not receive the hunting products.</CaravanSustenance.Reason.CEHuntPlacementFailed>
+  <CaravanSustenance.Tooltip.CEShooterOneShot>{0} will fire 1 shot.</CaravanSustenance.Tooltip.CEShooterOneShot>
+  <CaravanSustenance.Tooltip.CEShooter>{0} will fire {1} shots.</CaravanSustenance.Tooltip.CEShooter>
+  <CaravanSustenance.Tooltip.CELoadedAmmo>From magazine: {1} × {0}</CaravanSustenance.Tooltip.CELoadedAmmo>
+  <CaravanSustenance.Tooltip.CEReserveAmmo>From inventory: {1} × {0}</CaravanSustenance.Tooltip.CEReserveAmmo>
+</LanguageData>
